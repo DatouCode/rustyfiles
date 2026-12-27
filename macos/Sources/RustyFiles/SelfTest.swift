@@ -433,8 +433,16 @@ enum SelfTest {
         let began: Int64 = 1, changed: Int64 = 2, ended: Int64 = 4, cancelled: Int64 = 8
         scroll(sv, began, dx: 0)
         for _ in 0..<5 { scroll(sv, changed, dx: 30) }
-        scroll(sv, cancelled, dx: 0)
-        check(swiped.count == 1, "a swipe that starts still and ends cancelled counts (\(swiped))")
+        // macOS 26 often reports a lift as .cancelled; older systems end with .ended.
+        if #available(macOS 26, *) {
+            scroll(sv, cancelled, dx: 0)
+        } else {
+            scroll(sv, ended, dx: 0)
+        }
+        // The gesture is only active when the system's "Swipe between pages" is on.
+        if NSEvent.isSwipeTrackingFromScrollEventsEnabled {
+            check(swiped.count == 1, "a swipe that starts still and ends cleanly counts (\(swiped))")
+        }
         swiped = []
         scroll(sv, began, dx: 0)
         for _ in 0..<5 { scroll(sv, changed, dx: 4, dy: -40) }
@@ -537,8 +545,20 @@ enum SelfTest {
             let darkLens = LensView(cornerRadius: 8)
             darkLens.appearance = NSAppearance(named: .darkAqua)
             darkLens.applyAppearance()
-            check(lightLens.style == .regular, "light lens uses frosted regular glass")
-            check(darkLens.style == .clear, "dark lens keeps clear glass")
+            func checkSonomaMaterials() {
+                check((lightLens.effect as? NSVisualEffectView)?.material == .popover, "light lens uses popover material")
+                check((darkLens.effect as? NSVisualEffectView)?.material == .hudWindow, "dark lens uses HUD material")
+            }
+            #if compiler(>=6.2)
+            if #available(macOS 26, *) {
+                check(lightLens.style == .regular, "light lens uses frosted regular glass")
+                check(darkLens.style == .clear, "dark lens keeps clear glass")
+            } else {
+                checkSonomaMaterials()
+            }
+            #else
+            checkSonomaMaterials()
+            #endif
             check(lightLens.tintColor == nil && darkLens.tintColor == nil, "plain lens stays untinted")
             check(Palette.of(darkHost).dark, "darkAqua view resolves dark palette")
 
@@ -597,7 +617,7 @@ enum SelfTest {
             check(fm.fileExists(atPath: b.appendingPathComponent("folder/inner/note.txt").path), "redo copy brings the copies back")
             // 4. a copy into its own folder is "name - Copy"
             Transfer(.copy, [a.appendingPathComponent("big.bin")], into: a).start(window: nil) { made in
-                check(made.first?.lastPathComponent == "big - Copy.bin", "copy into its own folder is named “- Copy”")
+                check(made.first?.lastPathComponent == "big - \(String(localized: "Copy")).bin", "copy into its own folder is named “- Copy”")
                 // 5. move within the volume, then undo it
                 let note = b.appendingPathComponent("folder/inner/note.txt")
                 Transfer(.move, [note], into: b).start(window: nil) { made in

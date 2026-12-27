@@ -475,28 +475,97 @@ enum Icons {
     }
 }
 
-/// A glass lens: the Liquid Glass piece that marks a selection over a glass window (the
-/// sidebar's selected place, the active tab, the round glass behind "+"), where the Windows
-/// app draws HyperGlass lenses. It sits *under* the drawn content, so text stays on top.
-/// In light mode it switches from `.clear` to `.regular` so dark text over it never drops
-/// into dark clear-glass refraction.
-@MainActor
-final class LensView: NSGlassEffectView {
-    private let tinted: Bool
+/// The window's glass surface: Liquid Glass on macOS 26+, and native visual-effect
+/// material on macOS 15 (Sequoia). Callers use one class so the fallback is invisible.
+class GlassBackground: NSView {
+    let effect: NSView
+    private var radius: CGFloat
 
-    init(cornerRadius: CGFloat, tinted: Bool = false) {
-        self.tinted = tinted
-        super.init(frame: .zero)
-        self.cornerRadius = cornerRadius
-        // live lensing under the pointer and on press (macOS 27); use KVC selector check so macOS 26 SDK builds cleanly
-        if #available(macOS 27.0, *), responds(to: Selector(("setEffectIsInteractive:"))) {
-            setValue(true, forKey: "effectIsInteractive")
+    var cornerRadius: CGFloat {
+        get { radius }
+        set {
+            radius = newValue
+            #if compiler(>=6.2)
+            if #available(macOS 26, *), let glass = effect as? NSGlassEffectView {
+                glass.cornerRadius = newValue
+                return
+            }
+            #endif
+            effect.wantsLayer = true
+            effect.layer?.cornerRadius = newValue
+            effect.layer?.masksToBounds = true
         }
-        applyAppearance()
+    }
+
+    init(frame: NSRect = .zero, cornerRadius: CGFloat, material: NSVisualEffectView.Material = .underWindowBackground) {
+        radius = cornerRadius
+        #if compiler(>=6.2)
+        if #available(macOS 26, *) {
+            let glass = NSGlassEffectView()
+            glass.cornerRadius = cornerRadius
+            effect = glass
+        } else {
+            effect = Self.frosted(cornerRadius: cornerRadius, material: material)
+        }
+        #else
+        effect = Self.frosted(cornerRadius: cornerRadius, material: material)
+        #endif
+        super.init(frame: frame)
+        effect.frame = bounds
+        effect.autoresizingMask = [.width, .height]
+        addSubview(effect)
+    }
+
+    private static func frosted(cornerRadius: CGFloat, material: NSVisualEffectView.Material) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = material
+        view.wantsLayer = true
+        view.layer?.cornerRadius = cornerRadius
+        view.layer?.masksToBounds = true
+        return view
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
+
+    func installContent(_ view: NSView) {
+        #if compiler(>=6.2)
+        if #available(macOS 26, *), let glass = effect as? NSGlassEffectView {
+            glass.contentView = view
+            return
+        }
+        #endif
+        effect.addSubview(view)
+    }
+}
+
+/// The selection lens's appearance, independent of the SDK's NSGlassEffectView.Style so
+/// the type checks work on toolchains older than Xcode 26 too.
+enum LensStyle: Equatable {
+    case regular
+    case clear
+}
+
+/// A glass lens: the Liquid Glass piece that marks a selection over a glass window (the
+/// sidebar's selected place, the active tab, the round glass behind "+"), where the Windows
+/// app draws HyperGlass lenses. It sits *under* the drawn content, so text stays on top.
+/// In light mode it switches from `.clear` to `.regular` so dark text over it never drops
+/// into dark clear-glass refraction. On macOS 15 it degrades to visual-effect materials.
+@MainActor
+final class LensView: GlassBackground {
+    private let tinted: Bool
+    private(set) var style: LensStyle = .regular
+    private(set) var tintColor: NSColor?
+
+    init(cornerRadius: CGFloat, tinted: Bool = false) {
+        self.tinted = tinted
+        super.init(cornerRadius: cornerRadius, material: .popover)
+        // live lensing under the pointer and on press (macOS 27); use KVC selector check so macOS 26 SDK builds cleanly
+        if #available(macOS 27.0, *), effect.responds(to: Selector(("setEffectIsInteractive:"))) {
+            effect.setValue(true, forKey: "effectIsInteractive")
+        }
+        applyAppearance()
+    }
 
     override var mouseDownCanMoveWindow: Bool { false }
 
@@ -515,10 +584,25 @@ final class LensView: NSGlassEffectView {
 
     func applyAppearance() {
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let nextStyle: NSGlassEffectView.Style = dark ? .clear : .regular
-        if style != nextStyle { style = nextStyle }
+        style = dark ? .clear : .regular
         let nextTint = tinted ? Palette.of(self).lensSelectionTint : nil
-        if tintColor != nextTint { tintColor = nextTint }
+        tintColor = nextTint
+        #if compiler(>=6.2)
+        if #available(macOS 26, *), let glass = effect as? NSGlassEffectView {
+            glass.style = dark ? .clear : .regular
+            glass.tintColor = nextTint
+            return
+        }
+        #endif
+        if let frosted = effect as? NSVisualEffectView {
+            frosted.material = dark ? .hudWindow : .popover
+            if let nextTint {
+                frosted.wantsLayer = true
+                frosted.layer?.backgroundColor = nextTint.withAlphaComponent(0.22).cgColor
+            } else {
+                frosted.layer?.backgroundColor = nil
+            }
+        }
     }
 
     /// Moves to `frame`, sliding there when it was already showing (the lens travels from the

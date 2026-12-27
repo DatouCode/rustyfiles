@@ -5,8 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CONFIG="${1:-release}"
-# The app runs on macOS 26 and later; the Rust core's C parts (zstd, …) must be built for it too.
-export MACOSX_DEPLOYMENT_TARGET=26.0
+# The app runs on macOS 15 and later; the Rust core's C parts (zstd, …) must be built for it too.
+export MACOSX_DEPLOYMENT_TARGET=15.0
 SWIFT_SRC=macos/Sources
 
 # rf-mac is a workspace of its own (the root workspace is the Windows app's); its build goes
@@ -37,8 +37,14 @@ cp target/mac/uniffi-swift/rf_macFFI.h "$SWIFT_SRC/rf_macFFI/include/rf_macFFI.h
 cp target/mac/uniffi-swift/rf_macFFI.modulemap "$SWIFT_SRC/rf_macFFI/include/module.modulemap"
 
 echo "==> Swift app ($CONFIG)"
-swift build --package-path macos -c "$CONFIG" ${SWIFT_ARCH[@]+"${SWIFT_ARCH[@]}"}
-BIN="$(swift build --package-path macos -c "$CONFIG" ${SWIFT_ARCH[@]+"${SWIFT_ARCH[@]}"} --show-bin-path)"
+# Keep SwiftPM's shared caches and manifest cache out of $HOME.
+SPM_CACHE="${SWIFTPM_CACHE_PATH:-$PWD/macos/.build/spm-cache}"
+SPM_SCRATCH="${SWIFTPM_SCRATCH_PATH:-$PWD/macos/.build}"
+SPM_ARGS=(--disable-sandbox --cache-path "$SPM_CACHE" --config-path "$SPM_CACHE/config"
+          --security-path "$SPM_CACHE/security" --scratch-path "$SPM_SCRATCH"
+          --manifest-cache local)
+swift build --package-path macos -c "$CONFIG" "${SPM_ARGS[@]}" ${SWIFT_ARCH[@]+"${SWIFT_ARCH[@]}"}
+BIN="$(swift build --package-path macos -c "$CONFIG" "${SPM_ARGS[@]}" ${SWIFT_ARCH[@]+"${SWIFT_ARCH[@]}"} --show-bin-path)"
 
 echo "==> Bundle"
 VERSION="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"

@@ -325,7 +325,7 @@ enum SettingsContent {
         case .performance:
             return pick(advancedRows(), ["Performance in the status bar"])
         case .developer:
-            return devRows()
+            return devRows() + pick(advancedRows(), ["Terminal command"])
         case .diagnostics:
             return pick(advancedRows(), ["Settings file", "Log file", "Cache", "Let scripts read the open folders"])
         case .speed:
