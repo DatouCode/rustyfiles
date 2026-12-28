@@ -711,7 +711,7 @@ enum SelfTest {
                             ArchiveDrag.current = nil
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                                 check(fm.fileExists(atPath: d.appendingPathComponent("inner/note.txt").path), "a folder dragged out of an archive arrives whole")
-                                unreadable(root) { links(root) { inside(root) { symlinkBadge(root) { dualPaneMove(root) { closedWindowFreed(root) { besideName(root) { replacedPicture(root) { folderAlias(root) { ownFolderIcon(root) { listWheel(root) { hyperSearch(root) { columnsRows(root) { scrollBars(root) { dropOnPicture(root) { dropInGap(root) { showInOpenTab(root) { searchText(root) { finish(root) } } } } } } } } } } } } } } } } } }
+                                unreadable(root) { links(root) { inside(root) { symlinkBadge(root) { dualPaneMove(root) { closedWindowFreed(root) { besideName(root) { replacedPicture(root) { folderAlias(root) { ownFolderIcon(root) { listWheel(root) { hyperSearch(root) { columnsRows(root) { scrollBars(root) { dropOnPicture(root) { dropInGap(root) { dropOnBreadcrumb(root) { showInOpenTab(root) { searchText(root) { finish(root) } } } } } } } } } } } } } } } } } } }
                             }
                         }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
@@ -1753,6 +1753,53 @@ enum SelfTest {
             window.orderOut(nil)
         }
         grouped()
+        done()
+    }
+
+    /// 26. a file dragged from a subfolder onto an earlier folder of the address bar moves into
+    /// that folder (Explorer's rule) without opening it.
+    private static func dropOnBreadcrumb(_ root: URL, then done: @escaping () -> Void) {
+        let fm = FileManager.default
+        let downloads = root.appendingPathComponent("bc-downloads"), inner = downloads.appendingPathComponent("1")
+        try? fm.createDirectory(at: inner, withIntermediateDirectories: true)
+        let file = inner.appendingPathComponent("a.txt"), moved = downloads.appendingPathComponent("a.txt")
+        fm.createFile(atPath: file.path, contents: Data("1".utf8))
+        let window = NSWindow(contentRect: NSRect(x: -30000, y: -30000, width: 600, height: 40), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let bar = BreadcrumbView()
+        bar.segments = [BreadcrumbView.Segment(title: "downloads", url: downloads), BreadcrumbView.Segment(title: "1", url: inner)]
+        var dropped: URL?
+        var opened: URL?
+        bar.onNavigate = { opened = $0 }
+        bar.onDropFiles = { url, info in
+            dropped = url
+            let urls = FileListController.droppedURLs(info)
+            Transfer(FileListController.dropKind(info, urls, into: url), urls, into: url).start(window: nil) { _ in }
+            return true
+        }
+        let host = FlippedView(frame: NSRect(x: 0, y: 0, width: 600, height: 40))
+        host.addSubview(bar)
+        bar.frame = host.bounds
+        window.contentView = host
+        window.orderBack(nil)
+        host.layoutSubtreeIfNeeded()
+        bar.layoutSubtreeIfNeeded()
+        // the "downloads" segment: home (14 + 8) + gap 2 + separator (12 + 8) + gap 2
+        let w = Draw.textWidth("downloads", font: Metrics.textSm) + 12
+        let point = NSPoint(x: 46 + w / 2, y: 20)
+        let drag = TestDrag(window: window, at: bar.convert(point, to: nil), from: nil)
+        drag.draggingPasteboard.clearContents()
+        drag.draggingPasteboard.writeObjects([file as NSURL])
+        defer { drag.draggingPasteboard.releaseGlobally() }
+        let entered = bar.draggingEntered(drag)
+        let updated = bar.draggingUpdated(drag)
+        let ok = bar.prepareForDragOperation(drag) && bar.performDragOperation(drag)
+        pump(until: { fm.fileExists(atPath: moved.path) })
+        check(entered == .move && updated == .move, "a file dragged onto an earlier folder of the address bar offers a move")
+        check(ok && dropped?.standardizedFileURL == downloads.standardizedFileURL, "the drop on an earlier folder of the address bar lands on that folder")
+        check(fm.fileExists(atPath: moved.path) && !fm.fileExists(atPath: file.path), "the file moves into that earlier folder")
+        check(opened == nil, "the drop does not open the folder")
+        window.orderOut(nil)
         done()
     }
 

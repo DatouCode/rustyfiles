@@ -493,6 +493,10 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             guard let self else { return nil }
             return self.sidebar.folderMenu(url) { [weak self] in self?.navigate(to: url) }.done()
         }
+        omni.breadcrumb.onDropFiles = { [weak self] url, info in
+            guard let self else { return false }
+            return self.dropFiles(info, into: url)
+        }
         omni.onSubmitPath = { [weak self] text in self?.submitPath(text) }
         omni.onSearch = { [weak self] text in self?.runSearch(text) }
         omni.onLiveSearch = { [weak self] text in self?.liveSearch(text) }
@@ -541,14 +545,20 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         }
         titleBar.strip.onDropFiles = { [weak self] i, info in
             guard let self, let t = self.tabs[safe: i] else { return false }
-            if ArchiveDrag.carries(info) {
-                ArchiveDrag.drop(into: t.url, window: self.window)
-                return true
-            }
-            let urls = FileListController.droppedURLs(info)
-            self.list.transfer(urls, into: t.url, kind: FileListController.dropKind(info, urls, into: t.url), selectHere: false)
+            return self.dropFiles(info, into: t.url)
+        }
+    }
+
+    /// Files dropped on a folder (a tab, a folder of the address bar): an archive's members are
+    /// written out and copied in, anything else moves or copies in by the usual drag rules.
+    private func dropFiles(_ info: NSDraggingInfo, into dest: URL) -> Bool {
+        if ArchiveDrag.carries(info) {
+            ArchiveDrag.drop(into: dest, window: window)
             return true
         }
+        let urls = FileListController.droppedURLs(info)
+        list.transfer(urls, into: dest, kind: FileListController.dropKind(info, urls, into: dest), selectHere: false)
+        return true
     }
 
     /// One pane's list: what it asks for is done in its pane, which first takes the keyboard.

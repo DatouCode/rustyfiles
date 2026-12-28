@@ -19,6 +19,10 @@ final class BreadcrumbView: HoverView {
     var onOpenInNewTab: ((URL) -> Void)?
     /// A right click on a folder of the path: the sidebar's menu for it (issue 331).
     var folderMenu: ((URL) -> NSMenu?)?
+    /// Files dropped on a folder of the path move (or copy) into it, as in Explorer.
+    var onDropFiles: ((URL, NSDraggingInfo) -> Bool)?
+
+    private var dropSegment: Int?
 
     private enum Part {
         case home
@@ -107,7 +111,12 @@ final class BreadcrumbView: HoverView {
         let hoveredRect = hoverPoint.flatMap(part(at:))?.1
         for (part, r) in parts {
             let hot = r == hoveredRect
-            if hot { Draw.roundedRect(r, radius: Metrics.radiusSmall, fill: p.hover) }
+            let dropping: Bool = {
+                guard case .segment(let i) = part else { return false }
+                return dropSegment == i
+            }()
+            if dropping { Draw.roundedRect(r, radius: Metrics.radiusSmall, fill: p.selection) }
+            else if hot { Draw.roundedRect(r, radius: Metrics.radiusSmall, fill: p.hover) }
             switch part {
             case .home:
                 Draw.icon("house", in: r, size: 14, color: hot ? p.text : p.textSecondary)
@@ -119,7 +128,7 @@ final class BreadcrumbView: HoverView {
                 let last = i == segments.count - 1
                 Draw.text(
                     segments[i].title, in: r.insetBy(dx: 6, dy: 0), font: last ? Metrics.textSmMedium : Metrics.textSm,
-                    color: (last || hot) ? p.text : p.textSecondary)
+                    color: (last || hot || dropping) ? p.text : p.textSecondary)
             }
         }
     }
@@ -139,12 +148,60 @@ final class BreadcrumbView: HoverView {
         }
     }
 
-    /// The folder of the path under `event`, if it is one on disk (not Home, Settings, a search…).
-    private func folder(at event: NSEvent) -> URL? {
-        guard let (part, _) = part(at: convert(event.locationInWindow, from: nil)), case .segment(let i) = part else { return nil }
+    /// The folder of the path under `point`, if it is one on disk (not Home, Settings, a search…).
+    private func folder(at point: NSPoint) -> (Int, URL)? {
+        guard let (part, _) = part(at: point), case .segment(let i) = part else { return nil }
         let url = segments[i].url
         var dir: ObjCBool = false
-        return url.isFileURL && FileManager.default.fileExists(atPath: url.path, isDirectory: &dir) && dir.boolValue ? url : nil
+        return url.isFileURL && FileManager.default.fileExists(atPath: url.path, isDirectory: &dir) && dir.boolValue ? (i, url) : nil
+    }
+
+    private func folder(at event: NSEvent) -> URL? {
+        folder(at: convert(event.locationInWindow, from: nil))?.1
+    }
+
+    // MARK: files dropped on a folder of the path
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        registerForDraggedTypes([.fileURL] + ArchiveDrag.draggedTypes)
+    }
+
+    /// The segment a drag is over; redraws only when it changes (`draggingUpdated` fires on
+    /// every pointer move).
+    private func setDropSegment(_ i: Int?) {
+        guard dropSegment != i else { return }
+        dropSegment = i
+        needsDisplay = true
+    }
+
+    private func dropOperation(_ info: NSDraggingInfo) -> NSDragOperation {
+        guard let (i, dest) = folder(at: convert(info.draggingLocation, from: nil)) else {
+            setDropSegment(nil)
+            return []
+        }
+        if ArchiveDrag.carries(info) {
+            setDropSegment(i)
+            return .copy
+        }
+        let urls = FileListController.droppedURLs(info)
+        // Dropping a file onto the folder it is already in does nothing (Explorer rules too).
+        guard !urls.isEmpty, !urls.allSatisfy({ $0.deletingLastPathComponent().standardizedFileURL == dest.standardizedFileURL }) else {
+            setDropSegment(nil)
+            return []
+        }
+        setDropSegment(i)
+        return FileListController.dropKind(info, urls, into: dest) == .copy ? .copy : .move
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { dropOperation(sender) }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { dropOperation(sender) }
+    override func draggingExited(_ sender: NSDraggingInfo?) { setDropSegment(nil) }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        defer { setDropSegment(nil) }
+        guard let i = dropSegment, i < segments.count, dropOperation(sender) != [] else { return false }
+        return onDropFiles?(segments[i].url, sender) ?? false
     }
 
     override func otherMouseUp(with event: NSEvent) {
