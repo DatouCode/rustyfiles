@@ -92,6 +92,9 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
      private let galleryStage = GalleryStageView()
      private var springTarget: URL?
      private var springTimer: Timer?
+     private var springPoint: NSPoint?
+     private var springRect: NSRect?
+     private var springSince: TimeInterval = 0
     /// The archive and the folder in it, while one is shown.
     private(set) var archive: ArchiveView?
     var sortKey: ListColumn = AppSettings.sortKey
@@ -3250,27 +3253,73 @@ extension FileListController {
         return true
     }
 
-    /// Spring-loaded folders: hovering a dragged item over a folder opens it after Finder's springing delay.
-    private func updateSpringLoad(for dest: URL?, valid: Bool) {
-        guard valid, let dest, dest != url else {
+    /// How far (px) the pointer may wander and still count as resting on the folder: a hand is
+    /// never perfectly still.
+    private static let springSlop: CGFloat = 8
+
+    /// True when the pointer moved enough to restart the one-second rest.
+    private func springMoved(_ point: NSPoint) -> Bool {
+        guard let anchor = springPoint else { return false }
+        return abs(anchor.x - point.x) > Self.springSlop || abs(anchor.y - point.y) > Self.springSlop
+    }
+
+    /// Spring-loaded folders: the pointer must rest on a folder for a full second. Polled every
+    /// 50 ms from a `.common` timer (the drag's `.eventTracking` run loop never runs `.default`
+    /// timers), because the drag leaves the row without a final `validateDrop`: once the pointer
+    /// stops moving, no further `validateDrop` arrives, so cancelling the timer on movement left
+    /// nothing to fire after the hand settled. Movement on the same folder restarts the rest;
+    /// leaving the row, releasing the mouse, or ending the drag cancels it.
+    private func updateSpringLoad(for dest: URL?, valid: Bool, rowRect: NSRect?) {
+        let point = NSEvent.mouseLocation
+        guard valid, let dest, dest != url, let rowRect, rowRect.contains(point) else {
+            if springTarget != nil { cancelSpringLoad() }
+            return
+        }
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: "com.apple.springing.enabled") != nil && !defaults.bool(forKey: "com.apple.springing.enabled") {
             cancelSpringLoad()
             return
         }
-        if springTarget == dest { return }
-        cancelSpringLoad()
-        let defaults = UserDefaults.standard
-        if defaults.object(forKey: "com.apple.springing.enabled") != nil && !defaults.bool(forKey: "com.apple.springing.enabled") {
+        if springTarget == dest, springTimer != nil {
+            if springMoved(point) {
+                springPoint = point
+                springSince = ProcessInfo.processInfo.systemUptime
+            }
             return
         }
-        let configured = defaults.double(forKey: "com.apple.springing.delay")
-        let delay = configured > 0 ? min(max(configured, 0.2), 2.0) : 0.65
+        cancelSpringLoad()
         springTarget = dest
-        springTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.springTarget == dest else { return }
-                self.cancelSpringLoad()
-                self.onOpenFolder?(dest)
-            }
+        springPoint = point
+        springRect = rowRect
+        springSince = ProcessInfo.processInfo.systemUptime
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] t in
+            guard let self else { t.invalidate(); return }
+            MainActor.assumeIsolated { self.springTick() }
+        }
+        RunLoop.current.add(timer, forMode: .common)
+        springTimer = timer
+    }
+
+    /// Runs while a folder is armed: fires once the pointer has rested on it for a second, and
+    /// gives up as soon as the mouse is released, moves, or leaves the folder's frame.
+    private func springTick() {
+        guard let dest = springTarget, let rect = springRect else {
+            cancelSpringLoad()
+            return
+        }
+        let point = NSEvent.mouseLocation
+        if NSEvent.pressedMouseButtons == 0 || !rect.contains(point) {
+            cancelSpringLoad()
+            return
+        }
+        if springMoved(point) {
+            springPoint = point
+            springSince = ProcessInfo.processInfo.systemUptime
+            return
+        }
+        if ProcessInfo.processInfo.systemUptime - springSince >= 1.0 {
+            cancelSpringLoad()
+            onOpenFolder?(dest)
         }
     }
 
@@ -3278,35 +3327,74 @@ extension FileListController {
         springTimer?.invalidate()
         springTimer = nil
         springTarget = nil
+        springPoint = nil
+        springRect = nil
+    }
+
+    /// The folder row under the pointer, if any: Explorer treats the whole row as the folder.
+    /// AppKit proposes `.above` near a row's edges, where the drop used to be refused (so the
+    /// drag stopped feeding the spring-load timer) and resting opened nothing.
+    private func hoveredFolderRow(_ tableView: NSTableView, _ info: NSDraggingInfo) -> Int {
+        let row = tableView.row(at: tableView.convert(info.draggingLocation, from: nil))
+        guard row >= 0, row < tableView.numberOfRows, let d = dropTarget(row: row), d != url else { return -1 }
+        return row
+    }
+
+    private func hoveredFolderRow(_ collectionView: NSCollectionView, _ info: NSDraggingInfo) -> Int {
+        guard let p = collectionView.indexPathForItem(at: collectionView.convert(info.draggingLocation, from: nil)) else { return -1 }
+        let row = gridRow(p)
+        guard row >= 0, let d = dropTarget(row: row), d != url else { return -1 }
+        return row
     }
 
     func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int, proposedDropOperation op: NSTableView.DropOperation) -> NSDragOperation {
-        let onFolder = op == .on && dropTarget(row: row) != url
-        if !onFolder { tableView.setDropRow(-1, dropOperation: .on) }
-        let dest = dropTarget(row: onFolder ? row : nil)
+        let hovered = hoveredFolderRow(tableView, info)
+        let folderRow = hovered >= 0 ? hovered : (op == .on && dropTarget(row: row) != url ? row : -1)
+        if folderRow >= 0 {
+            tableView.setDropRow(folderRow, dropOperation: .on)
+        } else {
+            tableView.setDropRow(-1, dropOperation: .on)
+        }
+        let dest = dropTarget(row: folderRow >= 0 ? folderRow : nil)
         let res = validate(info, into: dest)
-        updateSpringLoad(for: onFolder ? dest : nil, valid: !res.isEmpty)
+        let springDest: URL? = folderRow >= 0 ? dest.flatMap { $0 == url ? nil : $0 } : nil
+        var rect: NSRect?
+        if springDest != nil, folderRow >= 0, folderRow < tableView.numberOfRows, let window = tableView.window {
+            rect = window.convertToScreen(tableView.convert(tableView.rect(ofRow: folderRow), to: nil))
+        }
+        updateSpringLoad(for: springDest, valid: springDest != nil, rowRect: rect)
         return res
     }
 
     func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int, dropOperation op: NSTableView.DropOperation) -> Bool {
         cancelSpringLoad()
-        return accept(info, into: dropTarget(row: row >= 0 && op == .on ? row : nil))
+        let hovered = hoveredFolderRow(tableView, info)
+        let folderRow = hovered >= 0 ? hovered : (row >= 0 && op == .on ? row : nil)
+        return accept(info, into: dropTarget(row: folderRow))
     }
 
     func collectionView(_ collectionView: NSCollectionView, validateDrop info: NSDraggingInfo, proposedIndexPath path: AutoreleasingUnsafeMutablePointer<NSIndexPath>, dropOperation op: UnsafeMutablePointer<NSCollectionView.DropOperation>) -> NSDragOperation {
-        let row = gridRow(path.pointee as IndexPath)
-        let onFolder = op.pointee == .on && dropTarget(row: row) != url
-        if !onFolder { op.pointee = .before }
-        let dest = dropTarget(row: onFolder ? row : nil)
+        let hovered = hoveredFolderRow(collectionView, info)
+        let proposed = gridRow(path.pointee as IndexPath)
+        let folderRow = hovered >= 0 ? hovered : (op.pointee == .on && dropTarget(row: proposed) != url ? proposed : -1)
+        op.pointee = folderRow >= 0 ? .on : .before
+        let dest = dropTarget(row: folderRow >= 0 ? folderRow : nil)
         let res = validate(info, into: dest)
-        updateSpringLoad(for: onFolder ? dest : nil, valid: !res.isEmpty)
+        let springDest: URL? = folderRow >= 0 ? dest.flatMap { $0 == url ? nil : $0 } : nil
+        var rect: NSRect?
+        if springDest != nil, folderRow >= 0, let window = collectionView.window,
+           let attr = collectionView.layoutAttributesForItem(at: gridPath(folderRow)) {
+            rect = window.convertToScreen(collectionView.convert(attr.frame, to: nil))
+        }
+        updateSpringLoad(for: springDest, valid: springDest != nil, rowRect: rect)
         return res
     }
 
     func collectionView(_ collectionView: NSCollectionView, acceptDrop info: NSDraggingInfo, indexPath: IndexPath, dropOperation op: NSCollectionView.DropOperation) -> Bool {
         cancelSpringLoad()
-        return accept(info, into: dropTarget(row: op == .on ? gridRow(indexPath) : nil))
+        let hovered = hoveredFolderRow(collectionView, info)
+        let folderRow = hovered >= 0 ? hovered : (op == .on ? gridRow(indexPath) : nil)
+        return accept(info, into: dropTarget(row: folderRow))
     }
 }
 
