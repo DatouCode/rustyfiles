@@ -1,5 +1,4 @@
 import AppKit
-import Quartz
 
 // MARK: - File types (open_rules_page.rs)
 
@@ -175,7 +174,6 @@ enum Shortcuts {
     static weak var activeRecorder: ShortcutRecorder?
 
     static func installMouseMonitor() {
-        installQuickLookWheelMonitor()
         _ = NSEvent.addLocalMonitorForEvents(matching: [.otherMouseUp, .swipe]) { event in
             guard let combo = Combo(pointingEvent: event) else { return event }
             if let recorder = activeRecorder, let window = recorder.window,
@@ -209,70 +207,6 @@ enum Shortcuts {
             }
             return nil
         }
-    }
-
-    /// While Quick Look is open, the thumb wheel steps through images instead of switching tabs.
-    /// Logitech Options can send horizontal scrolling, a swipe, a side button or a keystroke, so
-    /// every form of "previous / next" is redirected to ↑ / ↓ while the panel is visible and
-    /// passed through untouched when it is not.
-    private static func installQuickLookWheelMonitor() {
-        var wheelTravel: CGFloat = 0
-        _ = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .swipe, .otherMouseUp, .keyDown]) { event in
-            guard quickLookVisible(), NSApp.modalWindow == nil,
-                  let list = AppDelegate.shared.frontController?.list else { return event }
-            let step: Int?
-            switch event.type {
-            case .scrollWheel:
-                guard event.deltaX != 0, abs(event.deltaX) > abs(event.deltaY) else { return event }
-                // One notch of a thumb wheel can arrive as many small events; wait for a full
-                // notch before stepping so a single turn does not skip several images.
-                wheelTravel += event.deltaX
-                guard abs(wheelTravel) >= 1 else { return nil }
-                // Forward on the MX Master's thumb wheel sends positive deltaX and means
-                // "next", matching the direction the user turns it to browse images.
-                let direction = wheelTravel > 0 ? 1 : -1
-                wheelTravel = 0
-                step = direction
-            case .swipe:
-                guard event.deltaX != 0, abs(event.deltaX) > abs(event.deltaY) else { return event }
-                step = event.deltaX > 0 ? 1 : -1
-            case .otherMouseUp:
-                guard event.buttonNumber == 3 || event.buttonNumber == 4 else { return event }
-                step = event.buttonNumber == 3 ? 1 : -1
-            case .keyDown:
-                step = quickLookStep(forKey: event)
-            default:
-                return event
-            }
-            guard let step else { return event }
-            list.stepQuickLookSelection(step)
-            return nil
-        }
-    }
-
-    private static func quickLookVisible() -> Bool {
-        QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared()?.isVisible == true
-    }
-
-    /// A key bound to Next/Previous Tab or Back/Forward (including ⌘[ / ⌘] from Logitech's
-    /// browser shortcuts) steps the preview instead of changing tabs or history.
-    private static func quickLookStep(forKey event: NSEvent) -> Int? {
-        let mods = event.modifierFlags.intersection(Shortcuts.modifiers)
-        let char = event.charactersIgnoringModifiers ?? ""
-        let steps: [String: Int] = [
-            NSStringFromSelector(#selector(BrowserWindowController.selectNextTab(_:))): 1,
-            NSStringFromSelector(#selector(BrowserWindowController.selectPreviousTab(_:))): -1,
-            NSStringFromSelector(#selector(BrowserWindowController.goForward(_:))): 1,
-            NSStringFromSelector(#selector(BrowserWindowController.goBack(_:))): -1,
-        ]
-        for command in commands() {
-            guard let direction = steps[command.selector], let combo = command.combo,
-                  !combo.key.isEmpty, combo.key == char, combo.flags == mods else { continue }
-            return direction
-        }
-        if char == "[" && !mods.contains(.control) { return -1 }
-        if char == "]" && !mods.contains(.control) { return 1 }
-        return nil
     }
 
     struct Combo: Codable, Equatable {

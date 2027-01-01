@@ -2839,21 +2839,6 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         return true
     }
 
-    /// Moves the selection one item while Quick Look is open, using the same arrow-key path
-    /// as the keyboard so the panel reloads on the new file.
-    func stepQuickLookSelection(_ step: Int) {
-        guard step != 0, let panel = QLPreviewPanel.shared(), panel.isVisible else { return }
-        let up = step < 0
-        let key = up ? NSUpArrowFunctionKey : NSDownArrowFunctionKey
-        let chars = String(Character(UnicodeScalar(key)!))
-        guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero,
-                                           modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                                           windowNumber: panel.windowNumber, context: nil, characters: chars,
-                                           charactersIgnoringModifiers: chars, isARepeat: false,
-                                           keyCode: up ? 126 : 125) else { return }
-        _ = previewPanel(panel, handle: event)
-    }
-
     // MARK: keys (shared by the table and the grid)
 
     /// Space toggles Quick Look, Enter opens, F2 renames, Backspace goes back and ⌘⌫ / Delete
