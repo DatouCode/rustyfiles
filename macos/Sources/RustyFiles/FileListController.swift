@@ -3390,7 +3390,7 @@ extension FileListController {
     }
 
     /// Spring-loaded folders: the pointer must rest on a folder for a full second. Polled every
-    /// 50 ms from a `.common` timer (the drag's `.eventTracking` run loop never runs `.default`
+    /// 100 ms from a `.common` timer (the drag's `.eventTracking` run loop never runs `.default`
     /// timers), because the drag leaves the row without a final `validateDrop`: once the pointer
     /// stops moving, no further `validateDrop` arrives, so cancelling the timer on movement left
     /// nothing to fire after the hand settled. Movement on the same folder restarts the rest;
@@ -3418,7 +3418,7 @@ extension FileListController {
         springPoint = point
         springRect = rowRect
         springSince = ProcessInfo.processInfo.systemUptime
-        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] t in
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] t in
             guard let self else { t.invalidate(); return }
             MainActor.assumeIsolated { self.springTick() }
         }
