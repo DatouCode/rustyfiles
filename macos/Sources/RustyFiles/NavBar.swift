@@ -277,6 +277,14 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
     var onLiveSearch: ((String) -> Void)?
     private var liveSearchWork: DispatchWorkItem?
 
+    private let ghost = PathGhostView()
+    private var suggestionsPanel: PathSuggestionsPanel?
+    private var suggestions: [PathSuggestion] = []
+    private var selectedSuggestion = 0
+    private var ghostSuffix = ""
+    /// True once ↑/↓ or a click picked a row: Enter then goes to that row, not to the typed text.
+    private var movedSelection = false
+
     private func scheduleLiveSearch() {
         guard AppSettings.searchWhileTyping else { return }
         liveSearchWork?.cancel()
@@ -305,7 +313,8 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
             self.mode == .filter ? self.end() : self.begin(.filter)
         }
         breadcrumb.onEmptyClick = { [weak self] in self?.begin(.path) }
-        [breadcrumb, field, divider, commandButton, searchButton].forEach(addSubview)
+        [breadcrumb, field, ghost, divider, commandButton, searchButton].forEach(addSubview)
+        ghost.isHidden = true
     }
 
     @available(*, unavailable)
@@ -328,6 +337,8 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
         breadcrumb.frame = content
         let fh: CGFloat = 20
         field.frame = NSRect(x: content.minX + 4, y: (h - fh) / 2, width: content.width - 4, height: fh)
+        updateGhostFrame()
+        if let panel = suggestionsPanel { layoutSuggestionsPanel(panel) }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -347,6 +358,7 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
     }
 
     func begin(_ m: Mode) {
+        hideSuggestions()
         mode = m
         breadcrumb.isHidden = true
         field.isHidden = false
@@ -376,6 +388,7 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
     /// Back to the breadcrumb (a filter is cleared).
     func end() {
         liveSearchWork?.cancel()
+        hideSuggestions()
         if mode == .filter { onFilter?("") }
         mode = .breadcrumb
         field.isHidden = true
@@ -389,6 +402,8 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
         if mode == .filter {
             onFilter?(field.stringValue)
             scheduleLiveSearch()
+        } else if mode == .path {
+            updateSuggestions()
         }
     }
 
@@ -396,7 +411,7 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
         switch selector {
         case #selector(NSResponder.insertNewline(_:)):
             if mode == .path {
-                let text = field.stringValue
+                let text = submitCandidate()
                 end()
                 onSubmitPath?(text)
             } else {
@@ -411,17 +426,141 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
             }
             return true
         case #selector(NSResponder.cancelOperation(_:)):
+            if mode == .path && suggestionsPanel != nil {
+                hideSuggestions()
+                return true
+            }
             end()
             return true
+        case #selector(NSResponder.moveDown(_:)):
+            if mode == .path && !suggestions.isEmpty { moveSuggestion(1); return true }
+        case #selector(NSResponder.moveUp(_:)):
+            if mode == .path && !suggestions.isEmpty { moveSuggestion(-1); return true }
+        case #selector(NSResponder.insertTab(_:)), #selector(NSResponder.moveRight(_:)):
+            if mode == .path, !ghostSuffix.isEmpty, let editor = field.currentEditor(),
+               editor.selectedRange.location == (field.stringValue as NSString).length {
+                acceptGhost()
+                return true
+            }
         default:
-            return false
+            break
         }
+        return false
     }
 
     func controlTextDidEndEditing(_ note: Notification) {
         // clicking away (the list, a tab, another field) leaves the filter / search box too; the
         // search it started stays on the page, and Escape or Enter end the box as before
         if mode == .path || (mode == .filter && AppSettings.searchWhileTyping) { end() }
+    }
+
+    // MARK: path completion
+
+    private func updateSuggestions() {
+        guard mode == .path, let window else { hideSuggestions(); return }
+        let typed = field.stringValue
+        movedSelection = false
+        suggestions = PathCompleter.suggestions(for: typed, base: currentPath)
+        selectedSuggestion = 0
+        ghostSuffix = PathCompleter.inlineCompletion(for: typed, suggestions: suggestions)
+        guard !suggestions.isEmpty else { hideSuggestions(); return }
+        let panel = suggestionsPanel ?? PathSuggestionsPanel()
+        suggestionsPanel = panel
+        panel.content.suggestions = suggestions
+        panel.content.selected = 0
+        panel.content.onPick = { [weak self] in self?.pick($0) }
+        panel.content.onHover = { [weak self] in self?.hover($0) }
+        layoutSuggestionsPanel(panel)
+        if panel.parent == nil { window.addChildWindow(panel, ordered: .above) }
+        panel.orderFront(nil)
+        updateGhostFrame()
+    }
+
+    private func hideSuggestions() {
+        guard let panel = suggestionsPanel else { return }
+        panel.orderOut(nil)
+        panel.parent?.removeChildWindow(panel)
+        suggestionsPanel = nil
+        suggestions = []
+        ghostSuffix = ""
+        movedSelection = false
+        ghost.isHidden = true
+    }
+
+    private func layoutSuggestionsPanel(_ panel: PathSuggestionsPanel) {
+        guard let window else { return }
+        let rows = min(suggestions.count, PathSuggestionsView.maxRows)
+        let h = PathSuggestionsView.headerHeight + CGFloat(rows) * PathSuggestionsView.rowHeight + 6
+        let screenWidth = window.screen?.visibleFrame.width ?? 1200
+        let w = min(max(frame.width, 460), screenWidth - 20)
+        // `self` is flipped: y below the pill is its height + 4.
+        let anchor = window.convertToScreen(convert(NSRect(x: 0, y: frame.height + 4, width: frame.width, height: 0), to: nil))
+        var x = anchor.minX
+        var y = anchor.minY - h
+        if let vis = window.screen?.visibleFrame {
+            x = min(max(x, vis.minX + 10), vis.maxX - w - 10)
+            if y < vis.minY + 10 { y = anchor.maxY + 4 }
+        }
+        panel.setFrame(NSRect(x: x, y: y, width: w, height: h), display: true)
+    }
+
+    private func updateGhostFrame() {
+        let length = (field.stringValue as NSString).length
+        guard mode == .path, !ghostSuffix.isEmpty else { ghost.isHidden = true; return }
+        let caretX: CGFloat
+        if let editor = field.currentEditor() as? NSTextView {
+            guard editor.selectedRange.location == length else { ghost.isHidden = true; return }
+            // firstRect is in screen coordinates; convert from screen, then into this view.
+            let r = editor.firstRect(forCharacterRange: NSRange(location: length, length: 0), actualRange: nil)
+            let winPoint = window?.convertFromScreen(NSRect(origin: r.origin, size: .zero)).origin ?? r.origin
+            caretX = convert(winPoint, from: nil).x
+        } else {
+            caretX = field.frame.minX + 4 + field.attributedStringValue.size().width
+        }
+        let width = max(field.frame.maxX - caretX, 0)
+        ghost.text = ghostSuffix
+        ghost.frame = NSRect(x: caretX, y: field.frame.minY, width: width, height: field.frame.height)
+        ghost.isHidden = width <= 1
+    }
+
+    private func moveSuggestion(_ by: Int) {
+        guard !suggestions.isEmpty else { return }
+        movedSelection = true
+        selectedSuggestion = min(max(selectedSuggestion + by, 0), suggestions.count - 1)
+        suggestionsPanel?.content.selected = selectedSuggestion
+        ghostSuffix = PathCompleter.inlineCompletion(for: field.stringValue, suggestions: suggestions, selected: selectedSuggestion)
+        updateGhostFrame()
+    }
+
+    private func hover(_ row: Int) {
+        guard suggestions.indices.contains(row) else { return }
+        movedSelection = true
+        selectedSuggestion = row
+        ghostSuffix = PathCompleter.inlineCompletion(for: field.stringValue, suggestions: suggestions, selected: row)
+        updateGhostFrame()
+    }
+
+    private func acceptGhost() {
+        guard !ghostSuffix.isEmpty else { return }
+        field.stringValue += ghostSuffix
+        field.currentEditor()?.selectedRange = NSRange(location: (field.stringValue as NSString).length, length: 0)
+        updateSuggestions()
+    }
+
+    private func submitCandidate() -> String {
+        if movedSelection, suggestions.indices.contains(selectedSuggestion) { return suggestions[selectedSuggestion].text }
+        if !ghost.isHidden { return field.stringValue + ghostSuffix }
+        return field.stringValue
+    }
+
+    private func pick(_ row: Int) {
+        guard mode == .path, suggestions.indices.contains(row) else { return }
+        let text = suggestions[row].text
+        let parent = window
+        hideSuggestions()
+        end()
+        parent?.makeFirstResponder(nil)
+        onSubmitPath?(text)
     }
 }
 

@@ -39,6 +39,19 @@ enum SelfTest {
               "a sidebar drop can move a section to either end or leave it in place")
 
         do {
+            let lib = root.appendingPathComponent("Library")
+            try? fm.createDirectory(at: lib.appendingPathComponent("Containers"), withIntermediateDirectories: true)
+            try? fm.createDirectory(at: lib.appendingPathComponent("Group Containers"), withIntermediateDirectories: true)
+            try? "x".write(to: lib.appendingPathComponent("Comment.txt"), atomically: true, encoding: .utf8)
+            let typed = lib.appendingPathComponent("Con").path
+            let found = PathCompleter.suggestions(for: typed, base: root.path)
+            let ghost = PathCompleter.inlineCompletion(for: typed, suggestions: found)
+            check(found.first?.name == "Containers" && ghost == "tainers"
+                  && found.contains(where: { $0.name == "Group Containers" }),
+                  "path completion ranks the typed component's matches and offers the first prefix match inline")
+        }
+
+        do {
             let fakeLib = root.appendingPathComponent("Library")
             let cloud = fakeLib.appendingPathComponent("CloudStorage")
             try fm.createDirectory(at: cloud.appendingPathComponent("GoogleDrive-work"), withIntermediateDirectories: true)
